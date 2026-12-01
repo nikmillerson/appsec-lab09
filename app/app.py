@@ -1,217 +1,167 @@
-from flask import (
-    Flask,
-    request,
-    make_response,
-    render_template_string,
-    redirect,
-    url_for,
-)
-import sqlite3
 import os
+import secrets
+import sqlite3
+from contextlib import closing
+
+import click
+from flask import Flask, abort, redirect, render_template_string, request, session, url_for
+from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.serving import WSGIRequestHandler
 
 app = Flask(__name__)
-
+app.config.update(
+    # A restart signs out users unless a stable key is supplied by the deployment.
+    SECRET_KEY=os.environ.get("APP_SECRET_KEY") or secrets.token_bytes(32),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("APP_HTTPS_ONLY") == "1",
+    MAX_CONTENT_LENGTH=16 * 1024,
+)
 DB_PATH = os.environ.get("APP_DB_PATH", "app.db")
 
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT,
-            password TEXT,
-            role TEXT
+    with closing(sqlite3.connect(DB_PATH)) as db, db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL, role TEXT NOT NULL
+            )
+        """)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(users)")}
+        if "password" in columns or "password_hash" not in columns:
+            raise RuntimeError("Legacy users table: use a new APP_DB_PATH or migrate the database.")
+
+
+@app.cli.command("set-password")
+@click.argument("username", type=click.Choice(["admin", "user"]))
+def set_password(username):
+    """Create a lab account or change its password without printing it."""
+    password = click.prompt("New password", hide_input=True, confirmation_prompt=True)
+    if len(password) < 12:
+        raise click.ClickException("Use at least 12 characters.")
+    init_db()
+    with closing(sqlite3.connect(DB_PATH)) as db, db:
+        db.execute(
+            "INSERT INTO users(username, password_hash, role) VALUES (?, ?, ?) "
+            "ON CONFLICT(username) DO UPDATE SET password_hash=excluded.password_hash",
+            (username, generate_password_hash(password, method="pbkdf2:sha256:600000"), username),
         )
-        """
-    )
-    cur.execute("DELETE FROM users")
-    cur.execute(
-        "INSERT INTO users (username, password, role) VALUES ('admin', 'admin123', 'admin')"
-    )
-    cur.execute(
-        "INSERT INTO users (username, password, role) VALUES ('user', 'user123', 'user')"
-    )
-    conn.commit()
-    conn.close()
+    click.echo("Password saved.")
 
 
-@app.route("/")
+@app.after_request
+def security_headers(response):
+    response.headers.update({
+        "Content-Security-Policy": "default-src 'self'; object-src 'none'; "
+                                   "base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
+        "Cross-Origin-Embedder-Policy": "require-corp",
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+        "Cache-Control": "no-store",
+    })
+    if request.is_secure:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    return response
+
+
+@app.get("/")
 def index():
-    html = """
-    <h1>Vulnerable DAST Demo App</h1>
-    <p>Пример уязвимого приложения для лабораторной по DAST.</p>
+    return """
+    <h1>DAST — лабораторная 08</h1>
     <ul>
-      <li><a href="/echo?msg=Hello">Reflected XSS / echo</a></li>
-      <li><a href="/search?username=admin">SQL Injection / search</a></li>
-      <li><a href="/login">Небезопасный логин</a></li>
-      <li><a href="/profile">Профиль (зависит от cookie)</a></li>
-      <li><a href="/admin">«Админка» без нормальной авторизации</a></li>
-      <li><a href="/files/">Directory listing</a></li>
+      <li><a href="/echo?msg=Hello">Эхо</a></li>
+      <li><a href="/search">Поиск пользователя</a></li>
+      <li><a href="/login">Вход</a></li>
+      <li><a href="/profile">Профиль</a></li>
+      <li><a href="/admin">Администрирование</a></li>
     </ul>
     """
-    resp = make_response(html)
-    resp.set_cookie("session", "guest-session-id")
-    return resp
 
 
-@app.route("/echo")
+@app.get("/echo")
 def echo():
-    msg = request.args.get("msg", "")
-    template = """
-    <h2>Echo</h2>
-    <p>Сообщение: {msg}</p>
-    <p>Попробуйте передать что-нибудь вроде: <code>&lt;script&gt;alert('XSS')&lt;/script&gt;</code></p>
-    <a href="/">Назад</a>
-    """.format(msg=msg)
-    return render_template_string(template)
+    return render_template_string(
+        "<h2>Эхо</h2><p>Сообщение: {{ msg }}</p>", msg=request.args.get("msg", "")
+    )
 
 
-@app.route("/search")
+@app.get("/search")
 def search():
     username = request.args.get("username", "")
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    query = f"SELECT id, username, role FROM users WHERE username = '{username}'"  # nosec B608
-    rows = []
-    error = None
-    try:
-        for row in cur.execute(query):
-            rows.append(row)
-    except Exception as e:
-        error = str(e)
-
-    conn.close()
-
-    template = """
-    <h2>Поиск пользователя</h2>
-    <p>Запрос: <code>{{ query }}</code></p>
-    {% if error %}
-      <p style="color:red;">SQL error: {{ error }}</p>
-    {% endif %}
-    {% if rows %}
-      <ul>
-      {% for id, username, role in rows %}
-        <li>{{ id }} – {{ username }} ({{ role }})</li>
-      {% endfor %}
-      </ul>
-    {% else %}
-      <p>Ничего не найдено</p>
-    {% endif %}
-    <p>Попробуйте, например: <code>?username=admin' OR '1'='1</code></p>
-    <a href="/">Назад</a>
-    """
-    return render_template_string(template, query=query, rows=rows, error=error)
+    with closing(sqlite3.connect(DB_PATH)) as db:
+        row = db.execute("SELECT username FROM users WHERE username = ?", (username,)).fetchone()
+    return render_template_string("""
+        <h2>Поиск пользователя</h2>
+        <form><label>Имя: <input name="username"></label><button>Найти</button></form>
+        {% if row %}<p>{{ row[0] }}</p>{% elif username %}<p>Ничего не найдено</p>{% endif %}
+    """, row=row, username=username)
 
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "GET":
-        form = """
-        <h2>Логин</h2>
-        <form method="post">
-          <label>Username: <input type="text" name="username"></label><br>
-          <label>Password: <input type="password" name="password"></label><br>
-          <button type="submit">Login</button>
-        </form>
-        <p>Попробуйте: admin / admin123 или user / user123</p>
-        <a href="/">Назад</a>
-        """
-        return render_template_string(form)
+        if "csrf" not in session:
+            session["csrf"] = secrets.token_urlsafe(32)
+        return render_template_string("""
+            <h2>Вход</h2>
+            <form method="post">
+              <input type="hidden" name="csrf" value="{{ token }}">
+              <label>Имя: <input name="username" autocomplete="username"></label>
+              <label>Пароль: <input type="password" name="password" autocomplete="current-password"></label>
+              <button>Войти</button>
+            </form>
+        """, token=session["csrf"])
 
-    username = request.form.get("username", "")
-    password = request.form.get("password", "")
-
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-
-    query = f"SELECT id, username, role FROM users WHERE username = '{username}' AND password = '{password}'"  # nosec B608
-    row = cur.execute(query).fetchone()
-    conn.close()
-
-    if row:
-        _, uname, role = row
-        resp = make_response(
-            f"<h2>Добро пожаловать, {uname} ({role})!</h2><a href='/'>На главную</a>"
-        )
-
-        resp.set_cookie("user", uname)
-        resp.set_cookie("role", role)
-        return resp
-    else:
-        return render_template_string(
-            "<h2>Неверные учетные данные</h2><a href='/login'>Попробовать снова</a>"
-        )
+    token = session.get("csrf")
+    if not token or not secrets.compare_digest(token.encode(), request.form.get("csrf", "").encode()):
+        abort(400)
+    with closing(sqlite3.connect(DB_PATH)) as db:
+        row = db.execute(
+            "SELECT id, password_hash FROM users WHERE username = ?",
+            (request.form.get("username", ""),),
+        ).fetchone()
+    if not row or not check_password_hash(row[1], request.form.get("password", "")):
+        return "Неверное имя пользователя или пароль", 401
+    session.clear()
+    session["uid"] = row[0]
+    return redirect(url_for("profile"))
 
 
-@app.route("/profile")
+def current_user():
+    uid = session.get("uid")
+    if uid is None:
+        return None
+    with closing(sqlite3.connect(DB_PATH)) as db:
+        return db.execute("SELECT username, role FROM users WHERE id = ?", (uid,)).fetchone()
+
+
+@app.get("/profile")
 def profile():
-    username = request.cookies.get("user", "guest")
-    role = request.cookies.get("role", "guest")
-
-    template = """
-    <h2>Профиль пользователя</h2>
-    <p>Имя: {{ username }}</p>
-    <p>Роль: {{ role }}</p>
-    <p>Cookie легко подделать: можно выдать себе роль 'admin'.</p>
-    <a href="/">Назад</a>
-    """
-    return render_template_string(template, username=username, role=role)
+    username, role = current_user() or ("guest", "guest")
+    return render_template_string(
+        "<h2>Профиль</h2><p>Имя: {{ username }}</p><p>Роль: {{ role }}</p>",
+        username=username, role=role,
+    )
 
 
-@app.route("/admin")
+@app.get("/admin")
 def admin():
-    role = request.cookies.get("role", "guest")
-    if role != "admin":
-        return (
-            "<h2>Доступ запрещён: вы не admin</h2><p>Попробуйте изменить cookie 'role'.</p><a href='/'>Назад</a>",
-            403,
-        )
-
-    template = """
-    <h2>Admin panel</h2>
-    <p>Секретные настройки приложения (демо).</p>
-    <ul>
-      <li>DEBUG: true</li>
-      <li>FEATURE_FLAG: experimental_mode</li>
-    </ul>
-    <a href="/">Назад</a>
-    """
-    return render_template_string(template)
+    user = current_user()
+    if user is None or user[1] != "admin":
+        abort(403)
+    return "<h2>Администрирование</h2>"
 
 
-@app.route("/files/")
-@app.route("/files/<path:subpath>")
-def files(subpath=""):
-    base_dir = os.path.abspath(os.path.dirname(__file__))
-    target_dir = os.path.join(base_dir, "files")
-
-    full_path = os.path.join(target_dir, subpath)
-
-    if not os.path.exists(full_path):
-        return "<h2>Путь не найден</h2><a href='/'>Назад</a>", 404
-
-    if os.path.isdir(full_path):
-        entries = os.listdir(full_path)
-        items = "".join(
-            f"<li><a href='/files/{subpath}{'' if subpath.endswith('/') or subpath == '' else '/'}{e}'>{e}</a></li>"
-            for e in entries
-        )
-        html = f"""
-        <h2>Files under /files/{subpath}</h2>
-        <ul>{items}</ul>
-        <p>Пример directory listing без ограничений.</p>
-        <a href="/">Назад</a>
-        """
-        return html
-
-    with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
-        content = f.read()
-    return f"<pre>{content}</pre>"
+# The lab has no public files. The former /files/ routes intentionally return 404.
+class LabRequestHandler(WSGIRequestHandler):
+    def version_string(self):
+        return "lab08"
 
 
 if __name__ == "__main__":
     init_db()
-    app.run(host="0.0.0.0", port=8080, debug=True)  # nosec B201,B104
+    app.run(host="0.0.0.0", port=8080, debug=False, request_handler=LabRequestHandler)
