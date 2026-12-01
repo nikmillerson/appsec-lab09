@@ -1,0 +1,40 @@
+rules:
+  - id: flask-input-in-sql
+    languages: [python]
+    severity: ERROR
+    message: Данные HTTP-запроса попали в текст SQL, следует передавать значения в execute отдельными параметрами.
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: flask.request.args.get(...)
+          - pattern: flask.request.form.get(...)
+          - pattern: flask.request.args[$KEY]
+          - pattern: flask.request.form[$KEY]
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: $DB.execute($SQL, ...)
+          - focus-metavariable: $SQL
+
+  - id: python-hardcoded-secret
+    languages: [python]
+    severity: WARNING
+    message: Не храните пароли, токены или ключи в открытом виде,  использйте соответствующие для хранения секретов средства.
+    pattern-either:
+      - patterns:
+          - pattern: $NAME = "..."
+          - metavariable-regex:
+              metavariable: $NAME
+              regex: '(?i)^(?:\w+_)?(?:passw(?:or)?d|secret(?:_key)?|api_key|token)$'
+      - patterns:
+          - pattern: $DB.execute($SQL)
+          - metavariable-regex:
+              metavariable: $SQL
+              regex: >-
+                (?is)^.*?\bINSERT\s+INTO\s+users\s*\(\s*username\s*,\s*password\s*,\s*role\s*\)\s*VALUES\s*\(\s*'[^']*'\s*,\s*'[^']+'
+
+  - id: python-unsafe-eval
+    languages: [python]
+    severity: WARNING
+    message: eval интерпретирует выражение как Python-код, необходимо подвергать входящий в eval ввод обработке на допустимые и недопустимые значения.
+    pattern: eval(...)

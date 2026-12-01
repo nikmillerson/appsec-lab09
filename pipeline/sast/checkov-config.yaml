@@ -1,0 +1,7 @@
+framework:
+  - dockerfile
+file:
+  - app/Dockerfile
+output:
+  - json
+soft-fail: true
